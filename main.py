@@ -31,7 +31,6 @@ def evaluate_network_bitwise(network, base_vectors, mask):
 
 
 def schedule_parallel_layers(n_wires, network):
-    """حساب العمق المتوازي (عدد دورات المعالج) وتجميع البوابات المستقلة في طبقات"""
     wire_time = [0] * n_wires
     layer_map = {}
     for i, j in network:
@@ -46,7 +45,6 @@ def schedule_parallel_layers(n_wires, network):
 
 
 def render_ascii_circuit(n_wires, layers):
-    """رسم مخطط هندسي يوضح البوابات التي تعمل بالتوازي في كل دورة معالج"""
     grid = [f"w{w}: " for w in range(n_wires)]
     for stage_idx, stage_gates in enumerate(layers):
         cols = [["─"] * n_wires for _ in range(len(stage_gates))]
@@ -79,7 +77,22 @@ def get_symmetry_prefix(n_wires):
     return [(i, i + 1) for i in range(0, n_wires - 1, 2)]
 
 
-def mutate_tail(tail, all_pairs):
+def sanitize_tail(tail, prefix_last, all_pairs):
+    """إزالة أي بوابتين متطابقتين متتاليتين لأن تكرارهما عقيم رياضياً"""
+    prev = prefix_last
+    for idx, gate in enumerate(tail):
+        if gate == prev:
+            alt = random.choice(all_pairs)
+            while alt == prev:
+                alt = random.choice(all_pairs)
+            tail[idx] = alt
+            prev = alt
+        else:
+            prev = gate
+    return tail
+
+
+def mutate_tail(tail, prefix_last, all_pairs):
     child = list(tail)
     r = random.random()
     if r < 0.55:
@@ -92,77 +105,115 @@ def mutate_tail(tail, all_pairs):
         for _ in range(2):
             idx = random.randrange(len(child))
             child[idx] = random.choice(all_pairs)
-    return child
+    return sanitize_tail(child, prefix_last, all_pairs)
 
 
-def discover_optimal_parallel_network(n_wires, target_gates, target_depth, neural_seed=None, pop_size=380, max_gens=3500):
+def compress_parallel_depth(n_wires, prefix, tail, base_vectors, mask, target_depth, steps=350):
+    """الطور الثاني: إعادة ترتيب البوابات مع الحفاظ على 0 أخطاء لضغط دورات المعالج"""
+    all_pairs = list(combinations(range(n_wires), 2))
+    prefix_last = prefix[-1]
+    best_tail = list(tail)
+    best_depth, _ = schedule_parallel_layers(n_wires, prefix + best_tail)
+
+    for _ in range(steps):
+        if best_depth <= target_depth:
+            break
+        trial = mutate_tail(best_tail, prefix_last, all_pairs)
+        trial_net = prefix + trial
+        if evaluate_network_bitwise(trial_net, base_vectors, mask) == 0:
+            d, _ = schedule_parallel_layers(n_wires, trial_net)
+            if d <= best_depth:
+                best_tail = trial
+                best_depth = d
+
+    return best_tail, best_depth
+
+
+def discover_optimal_parallel_network(n_wires, target_gates, target_depth, neural_seed=None, pop_size=360, max_gens=6000):
     start_time = time.perf_counter()
     all_pairs = list(combinations(range(n_wires), 2))
     prefix = get_symmetry_prefix(n_wires)
+    prefix_last = prefix[-1]
     tail_len = target_gates - len(prefix)
 
     base_vectors, mask = build_zero_one_vectors(n_wires)
     population = [
-        [random.choice(all_pairs) for _ in range(tail_len)]
+        sanitize_tail([random.choice(all_pairs) for _ in range(tail_len)], prefix_last, all_pairs)
         for _ in range(pop_size)
     ]
 
     if neural_seed and len(neural_seed) > len(prefix):
-        population[0] = neural_seed[len(prefix):len(prefix) + tail_len]
+        population[0] = sanitize_tail(neural_seed[len(prefix):len(prefix) + tail_len], prefix_last, all_pairs)
 
     best_proven_net = None
     best_proven_depth = 999
+    global_best_failures = 999
+    stagnation_gens = 0
+    restarts = 0
 
     for gen in range(1, max_gens + 1):
+        # الطور الأول: تقييم سريع للأخطاء فقط دون عبء جدولة الطبقات
         scored = []
         for tail in population:
-            net = prefix + tail
-            failures = evaluate_network_bitwise(net, base_vectors, mask)
-            depth, _ = schedule_parallel_layers(n_wires, net)
-            scored.append((failures, depth, tail))
+            failures = evaluate_network_bitwise(prefix + tail, base_vectors, mask)
+            scored.append((failures, tail))
 
-        scored.sort(key=lambda item: (item[0], item[1]))
-        best_failures, best_depth, best_tail = scored[0]
+        scored.sort(key=lambda item: item[0])
+        best_failures, best_tail = scored[0]
 
-        # بحث محلي مزدوج: يقلل الأخطاء أولاً ثم يضغط العمق المتوازي (Parallel Depth Compression)
+        # بحث محلي سريع على أفضل فرد
         candidate = list(best_tail)
-        for _ in range(35):
-            trial = mutate_tail(candidate, all_pairs)
-            trial_net = prefix + trial
-            f = evaluate_network_bitwise(trial_net, base_vectors, mask)
-            d, _ = schedule_parallel_layers(n_wires, trial_net)
-            if (f, d) <= (best_failures, best_depth):
+        for _ in range(30):
+            trial = mutate_tail(candidate, prefix_last, all_pairs)
+            f = evaluate_network_bitwise(prefix + trial, base_vectors, mask)
+            if f <= best_failures:
                 candidate = trial
-                best_failures, best_depth = f, d
-                if best_failures == 0 and best_depth <= target_depth:
+                best_failures = f
+                if best_failures == 0:
                     break
         best_tail = candidate
 
+        if best_failures < global_best_failures:
+            global_best_failures = best_failures
+            stagnation_gens = 0
+        else:
+            stagnation_gens += 1
+
+        # الطور الثاني: عند الوصول إلى 0 أخطاء، نضغط العمق المتوازي ونبرهن عبر Z3
         if best_failures == 0:
-            candidate_net = prefix + best_tail
-            if best_depth < best_proven_depth and verify_sorting_network_z3(n_wires, candidate_net):
+            compressed_tail, depth = compress_parallel_depth(
+                n_wires, prefix, best_tail, base_vectors, mask, target_depth
+            )
+            candidate_net = prefix + compressed_tail
+            if depth < best_proven_depth and verify_sorting_network_z3(n_wires, candidate_net):
                 best_proven_net = candidate_net
-                best_proven_depth = best_depth
+                best_proven_depth = depth
                 if best_proven_depth <= target_depth:
                     elapsed = time.perf_counter() - start_time
                     layers = schedule_parallel_layers(n_wires, best_proven_net)[1]
                     return best_proven_net, best_proven_depth, layers, gen, elapsed
 
-        if gen % 500 == 0:
-            elites = [item[2] for item in scored[:20]]
-            population = elites + [
-                [random.choice(all_pairs) for _ in range(tail_len)]
-                for _ in range(pop_size - 20)
+            # إذا وصلنا لـ 0 أخطاء بعمق أكبر بدرجة واحدة، نعيد التشغيل للبحث عن عمق أقل
+            stagnation_gens = 140
+
+        # كسر الفخ المحلي: هدم كامل وإعادة بناء عند الركود
+        if stagnation_gens >= 140:
+            restarts += 1
+            stagnation_gens = 0
+            global_best_failures = 999
+            population = [
+                sanitize_tail([random.choice(all_pairs) for _ in range(tail_len)], prefix_last, all_pairs)
+                for _ in range(pop_size)
             ]
             continue
 
-        elites = [item[2] for item in scored[:35]]
+        elites = [item[1] for item in scored[:35]]
         next_gen = [best_tail] + elites[:34]
         while len(next_gen) < pop_size:
             p1, p2 = random.sample(elites, 2)
             cut = random.randint(1, tail_len - 1)
-            child = p1[:cut] + p2[cut:]
-            next_gen.append(mutate_tail(child, all_pairs))
+            child = sanitize_tail(p1[:cut] + p2[cut:], prefix_last, all_pairs)
+            next_gen.append(mutate_tail(child, prefix_last, all_pairs))
         population = next_gen
 
     if best_proven_net is not None:
@@ -173,40 +224,63 @@ def discover_optimal_parallel_network(n_wires, target_gates, target_depth, neura
     raise RuntimeError(f"لم يكتمل اكتشاف شبكة {n_wires} عناصر ضمن الحد الأقصى.")
 
 
-def export_c_code(discoveries):
-    """توليد كود C أصيل مرتب حسب مراحل التوازي لخطوط أنابيب المعالج (CPU Pipelines)"""
+def export_c_header_library(discoveries):
+    """توليد مكتبة C/C++ قياسية موحدة (Single-Header Library) جاهزة للإنتاج"""
     lines = [
-        "/* تم توليد هذا الملف آلياً بواسطة مختبر NeuroSymbolic-Algo-Lab v2.0 */",
-        "/* البوابات مجمعة حسب دورات التوازي (Parallel Stages) لتعظيم سرعة المعالج */",
-        "#define CAS(a, b) do { int t = (a); if (t > (b)) { (a) = (b); (b) = t; } } while (0)\n"
+        "/* neuro_sort.h - Auto-Generated & Formally Verified Sorting Library (Z3 Proven) */",
+        "#ifndef NEURO_SORT_H",
+        "#define NEURO_SORT_H",
+        "",
+        "#include <stddef.h>",
+        "#define NEURO_CAS(a, b) do { int _t = (a); if (_t > (b)) { (a) = (b); (b) = _t; } } while (0)",
+        ""
     ]
     for item in discoveries:
         n = item["n_wires"]
         depth = item["parallel_depth"]
         layers = item["parallel_layers"]
-        lines.append(f"static inline void sort_{n}_parallel_proven(int *arr) {{ /* Depth: {depth} cycles */")
+        lines.append(f"static inline void neuro_sort_{n}(int *arr) {{ /* {item['gate_count']} gates, {depth} parallel cycles */")
         for stage_idx, stage_gates in enumerate(layers, start=1):
-            gates_str = " ".join(f"CAS(arr[{i}], arr[{j}]);" for i, j in stage_gates)
-            lines.append(f"    /* Stage {stage_idx} */ {gates_str}")
+            gates_str = " ".join(f"NEURO_CAS(arr[{i}], arr[{j}]);" for i, j in stage_gates)
+            lines.append(f"    /* Cycle {stage_idx} */ {gates_str}")
         lines.append("}\n")
-    with open("proven_algorithms.c", "w", encoding="utf-8") as f:
+
+    lines.extend([
+        "static inline int neuro_sort_fixed(int *arr, size_t n) {",
+        "    switch (n) {",
+        "        case 0: case 1: return 1;",
+        "        case 2: NEURO_CAS(arr[0], arr[1]); return 1;",
+        "        case 3: NEURO_CAS(arr[0], arr[1]); NEURO_CAS(arr[1], arr[2]); NEURO_CAS(arr[0], arr[1]); return 1;"
+    ])
+    for item in discoveries:
+        n = item["n_wires"]
+        lines.append(f"        case {n}: neuro_sort_{n}(arr); return 1;")
+    lines.extend([
+        "        default: return 0;",
+        "    }",
+        "}",
+        "",
+        "#endif /* NEURO_SORT_H */"
+    ])
+
+    with open("neuro_sort.h", "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
 
 def main():
     proposer = NeuralProposer()
-    mode = "Hybrid Neural-Symbolic (GitHub Models Connected)" if proposer.is_connected() else "Multi-Objective Pareto Symbolic Engine v2.0"
+    mode = "Hybrid Neural-Symbolic (GitHub Models Connected)" if proposer.is_connected() else "Two-Phase Pareto Symbolic Engine v3.1"
 
     print("=" * 76)
     print(f"🧠 مختبر الاكتشاف العصبي-الرمزي | الوضع: {mode}")
     print("=" * 76)
 
-    # (عدد العناصر، الحد الأدنى للبوابات، الحد الأدنى لدورات التوازي)
     benchmarks = [
         (4, 5, 3),
         (5, 9, 5),
         (6, 12, 5),
-        (7, 16, 6)
+        (7, 16, 6),
+        (8, 19, 6)  # المعيار الكلاسيكي: 19 بوابة في 6 دورات متوازية فقط
     ]
 
     discoveries = []
@@ -233,11 +307,11 @@ def main():
 
     with open("discovered_algorithms.json", "w", encoding="utf-8") as f:
         json.dump(discoveries, f, indent=2, ensure_ascii=False)
-    export_c_code(discoveries)
+    export_c_header_library(discoveries)
 
     print("\n" + "=" * 76)
     print("📦 تم تحديث قاعدة البيانات العلمية: discovered_algorithms.json")
-    print("⚡ تم توليد كود C المتوازي: proven_algorithms.c")
+    print("📚 تم توليد مكتبة C القياسية الجاهزة للإنتاج: neuro_sort.h")
     print("=" * 76)
 
 

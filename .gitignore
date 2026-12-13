@@ -5,3 +5,5 @@ _archive/
 
 *.dll
 _bench_wrapper.c
+
+*.s
