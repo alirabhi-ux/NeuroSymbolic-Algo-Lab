@@ -7,3 +7,6 @@ _archive/
 _bench_wrapper.c
 
 *.s
+
+*.dll
+*.exe
