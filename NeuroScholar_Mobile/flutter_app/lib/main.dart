@@ -35,7 +35,7 @@ class ScholarHomeScreen extends StatefulWidget {
 class _ScholarHomeScreenState extends State<ScholarHomeScreen> {
   late final NeuroScholarNativeBridge _engine;
   final TextEditingController _queryController = TextEditingController();
-  final List> _messages = [];
+  final List _messages = [];
   int _selectedTab = 0;
   bool _isProUser = false;
   int _dailyQuestionsUsed = 0;

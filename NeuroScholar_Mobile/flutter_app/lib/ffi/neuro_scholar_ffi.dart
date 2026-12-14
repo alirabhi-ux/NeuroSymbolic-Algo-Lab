@@ -86,7 +86,7 @@ class NeuroScholarNativeBridge {
 
   Pointer<Void> _idxPtr = nullptr;
   final Map<int, String> bookTitles = {};
-  final List> chunks = [];
+  final List chunks = [];
 
   NeuroScholarNativeBridge() {
     _lib = _openNativeLibrary();

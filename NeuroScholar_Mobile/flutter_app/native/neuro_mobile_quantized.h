@@ -44,7 +44,13 @@ static inline int32_t neuro_mobile_dot_i8(const int8_t* __restrict a,
         acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(va1),  vget_low_s8(vb1)));
         acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(va1), vget_high_s8(vb1)));
     }
-    int32_t total = vaddvq_s32(vaddq_s32(acc0, acc1));
+    int32x4_t sum_vec = vaddq_s32(acc0, acc1);
+#if defined(__aarch64__)
+    int32_t total = vaddvq_s32(sum_vec);
+#else
+    int32x2_t sum_low = vadd_s32(vget_low_s32(sum_vec), vget_high_s32(sum_vec));
+    int32_t total = vget_lane_s32(vpadd_s32(sum_low, sum_low), 0);
+#endif
     for (; i < dim; ++i) total += (int32_t)a[i] * (int32_t)b[i];
     return total;
 #else
